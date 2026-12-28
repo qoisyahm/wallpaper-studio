@@ -1,6 +1,6 @@
 1 ICON "ikon.ico"
 1 VERSIONINFO
-FILEVERSION 0,2,2,0
+FILEVERSION 0,2,3,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -8,7 +8,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Wallpaper Studio"
       VALUE "ProductName", "Wallpaper Studio"
-      VALUE "FileVersion", "0.2.2"
+      VALUE "FileVersion", "0.2.3"
     END
   END
   BLOCK "VarFileInfo"

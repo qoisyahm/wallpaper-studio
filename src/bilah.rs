@@ -1,7 +1,7 @@
 //! Taskbar transparan dan sembunyi otomatis di sisi mana pun: menitipkan taskbar.dll (folder taskbar/) ke Explorer lewat XAML Diagnostics.
 //! DLL itu mengembalikan taskbar sendiri saat diminta berhenti atau saat proses ini mati.
 use std::{sync::{atomic::{AtomicU32, Ordering::SeqCst}, Arc}, time::{Duration, Instant}};
-use windows::{core::*, Win32::{Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::*, Threading::*}, UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}};
+use windows::{core::*, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::*, Threading::*}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}};
 use crate::desktop;
 
 // Nilai-nilai ini harus sama dengan taskbar/src/lib.rs.
@@ -135,6 +135,22 @@ fn milik_bilah(h: HWND) -> bool {
     matches!(desktop::kelas(h).as_str(), "XamlExplorerHostIslandWindow" | "XamlExplorerHostIslandWindow_WASDK" | "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" | "TaskListThumbnailWnd" | "#32768" | "tooltips_class32")
 }
 
+/// Titik ini tombol aplikasi di taskbar, bukan Start, pencarian, atau panel lain?
+/// Dicari lewat posisinya, karena ElementFromPoint di sini cuma menjawab jendela taskbar.
+fn tombol_aplikasi(uia: &IUIAutomation, bilah: HWND, c: POINT) -> bool {
+    let cari = || -> Result<bool> { unsafe {
+        let simpan = uia.CreateCacheRequest()?;
+        simpan.AddProperty(UIA_BoundingRectanglePropertyId)?;
+        let syarat = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from("Taskbar.TaskListButtonAutomationPeer"))?;
+        let semua = uia.ElementFromHandle(bilah)?.FindAllBuildCache(TreeScope_Descendants, &syarat, &simpan)?;
+        for i in 0..semua.Length()? {
+            if PtInRect(&semua.GetElement(i)?.CachedBoundingRectangle()?, c).as_bool() { return Ok(true); }
+        }
+        Ok(false)
+    } };
+    cari().unwrap_or(false)
+}
+
 /// Menentukan kapan taskbar muncul. Yang menggeser dan memulihkan adalah DLL-nya.
 fn awasi(hidup: impl Fn() -> bool) {
     const SELA: Duration = Duration::from_millis(30);
@@ -142,6 +158,9 @@ fn awasi(hidup: impl Fn() -> bool) {
     let mut panel = (HWND::default(), false);
     // Terakhir kali ada tanda Start atau pencarian mau dibuka atau masih terbuka.
     let mut perlu = None::<Instant>;
+    // Jendela yang sedang di depan saat tanda itu muncul, dan apakah tombol mouse masih ditekan sejak putaran lalu.
+    let (mut asal, mut ditekan) = (HWND::default(), false);
+    let uia: Option<IUIAutomation> = unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
     while hidup() {
         std::thread::sleep(SELA);
         // Selama ada aplikasi layar penuh di depan (game, film), jangan sentuh taskbar sama sekali.
@@ -175,8 +194,19 @@ fn awasi(hidup: impl Fn() -> bool) {
         // Start membaca area kerja sesaat sebelum terbuka, jadi siapkan sejak tombol Windows atau taskbar ditekan.
         // Jangan tiap taskbar tampil: mengubah area kerja membuat Explorer macet sekitar setengah detik.
         let tekan = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) != 0 };
-        if panel.1 || tekan(VK_LWIN) || tekan(VK_RWIN) || (tampak && di_monitor && jarak < tebal && tekan(VK_LBUTTON)) { perlu = Some(Instant::now()); }
-        area(t, if perlu.is_some_and(|p| p.elapsed() < Duration::from_millis(1200)) { tebal } else { 0 });
+        // Tombol aplikasi tidak dihitung: jendela yang dibuka dari situ akan ikut menyisakan celah setebal taskbar.
+        let di_bilah = tampak && di_monitor && jarak < tebal;
+        let klik = di_bilah && tekan(VK_LBUTTON);
+        let baru = klik && !ditekan && !uia.as_ref().is_some_and(|u| tombol_aplikasi(u, b, c));
+        ditekan = klik;
+        if panel.1 || tekan(VK_LWIN) || tekan(VK_RWIN) || baru {
+            if perlu.is_none() { asal = fg; }
+            perlu = Some(Instant::now());
+        } else if perlu.is_some_and(|p| p.elapsed() >= Duration::from_millis(1200)) || (fg != asal && !fg.is_invalid() && !desktop::milik_shell(fg) && !milik_bilah(fg)) {
+            // Yang terbuka ternyata aplikasi (Win+angka, Alt+Tab, atau dipilih dari Start), jadi langsung beri layar penuh.
+            perlu = None;
+        }
+        area(t, if perlu.is_some() { tebal } else { 0 });
         let ingin = panel.1 || unsafe {
             if tampak {
                 let bawah = GetAncestor(WindowFromPoint(c), GA_ROOT);
@@ -192,6 +222,8 @@ fn awasi(hidup: impl Fn() -> bool) {
             tampak = ingin;
             hitung = 0;
             suruh(WM_GESER, !tampak as usize, t);
+            // Panggilan pertama ke UI Automation lambat, jadi siapkan sebelum ada yang diklik.
+            if let (true, Some(u)) = (tampak, &uia) { tombol_aplikasi(u, b, c); }
         }
     }
     if let Some(t) = tepi {

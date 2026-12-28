@@ -1,0 +1,21 @@
+# Wallpaper bawaan. Salin file ini untuk membuat variasi baru.
+nama = Waves
+
+# Tiap lapisan: warna atas, warna bawah (gradasi vertikal)
+lapisan1 = #4a4f57, #24272c
+lapisan2 = #2b2e34, #1a1c20
+lapisan3 = #1d1f23, #0f1012
+
+# Batas antar lapisan: tinggi tengah, amplitudo, kecuraman, posisi x.
+lengkung1 = 0.400, -0.170, 1.500, -0.350
+lengkung2 = 0.740, 0.130, 1.900, 0.250
+
+# Gerakan: tinggi riak, kerapatan, kecepatan, gelap bayangan
+gelombang = 0.012, 4, 0.8, 0.6
+
+warna_teks = #ffffff
+# Tiap teks: posisi x, posisi y, tinggi huruf (0..1, relatif ke tinggi layar), file font di folder fonts.
+# Kalau font-nya tidak ada, dipakai Segoe UI Bold.
+hari = 0.5, 0.455, 0.050, segoeuib.ttf
+tanggal = 0.5, 0.520, 0.016, segoeuib.ttf
+jam = 0.5, 0.550, 0.014, segoeuib.ttf

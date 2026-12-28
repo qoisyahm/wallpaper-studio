@@ -1,0 +1,4 @@
+target/
+dist/
+# Aset milik orang lain yang cuma dipakai di laptop sendiri
+lokal/

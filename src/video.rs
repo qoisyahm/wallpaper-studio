@@ -15,14 +15,61 @@ impl IMFMediaEngineNotify_Impl for Kabar_Impl {
     }
 }
 
+fn mulai() {
+    static MULAI: Once = Once::new();
+    MULAI.call_once(|| unsafe { let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE); });
+}
+
+/// Ambil satu frame (BGRA) untuk pratinjau. Awal video sering hitam, jadi dicari yang sudah ada gambarnya.
+pub fn satu_frame(file: &Path) -> Result<(Vec<u8>, i32, i32)> {
+    mulai();
+    unsafe {
+        let mut a = None;
+        MFCreateAttributes(&mut a, 1)?;
+        let a = a.unwrap();
+        a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        let baca = MFCreateSourceReaderFromURL(&HSTRING::from(file), &a)?;
+        let alur = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        baca.SetCurrentMediaType(alur, None, &t)?;
+        let t = baca.GetCurrentMediaType(alur)?;
+        let u = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (w, h) = ((u >> 32) as usize, u as u32 as usize);
+        let langkah = t.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(0) as i32;
+        let mut hasil = Err(Error::from(E_FAIL));
+        for _ in 0..30 {
+            let (mut tanda, mut s) = (0, None);
+            baca.ReadSample(alur, 0, None, Some(&mut tanda), None, Some(&mut s))?;
+            if tanda & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { break; }
+            let Some(s) = s else { continue };
+            // Baris di memori bisa lebih lebar dari gambarnya, atau disusun dari bawah.
+            let b = s.ConvertToContiguousBuffer()?;
+            let (mut p, mut n) = (std::ptr::null_mut(), 0);
+            b.Lock(&mut p, None, Some(&mut n))?;
+            // Dekoder bisa memberi frame yang dibulatkan ke kelipatan 16 tanpa menyebutkannya di langkahnya.
+            let penuh = w.next_multiple_of(16) * 4;
+            let baris = if n as usize == penuh * h.next_multiple_of(16) { penuh } else if langkah != 0 { langkah.unsigned_abs() as usize } else { w * 4 };
+            let cukup = baris >= w * 4 && n as usize >= baris * h;
+            let data: Vec<u8> = if cukup { (0..h).map(|y| if langkah < 0 { h - 1 - y } else { y }).flat_map(|y| std::slice::from_raw_parts(p.add(y * baris), w * 4)).copied().collect() } else { vec![] };
+            b.Unlock()?;
+            if data.is_empty() { break; }
+            let terang = data.iter().step_by(997).any(|v| *v > 24 && *v < 255);
+            hasil = Ok((data, w as i32, h as i32));
+            if terang { break; }
+        }
+        hasil
+    }
+}
+
 pub struct Video {
     mesin: IMFMediaEngine, _manajer: IMFDXGIDeviceManager, tekstur: Option<ID3D11Texture2D>,
     pub srv: Option<ID3D11ShaderResourceView>, pub w: u32, pub h: u32, jalan: bool, pts: i64,
 }
 impl Video {
     pub fn buka(dev: &ID3D11Device, file: &Path, utama: HWND, ulang: bool) -> Result<Video> {
-        static MULAI: Once = Once::new();
-        MULAI.call_once(|| unsafe { let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE); });
+        mulai();
         unsafe {
             let _ = dev.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let (mut token, mut manajer) = (0, None);

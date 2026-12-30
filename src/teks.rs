@@ -1,5 +1,6 @@
 //! Isi teks (jam, tanggal, lagu, dll) dan rasterisasinya ke bitmap 8-bit. Hanya jalan saat isinya berubah.
-use crate::paket::{akar, Paket};
+use crate::paket::{akar, Paket, Teks};
+use std::path::Path;
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
 use windows::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
@@ -49,15 +50,14 @@ pub fn isi(pola: &str, w: &SYSTEMTIME, i: &Info) -> String {
 pub type Huruf = Vec<Option<FontVec>>;
 pub fn muat_font(p: &Paket) -> Huruf {
     let baca = |f: std::path::PathBuf| std::fs::read(f).ok().and_then(|b| FontVec::try_from_vec(b).ok());
-    p.teks.iter().map(|t| baca(akar().join("fonts").join(&t.font)).or_else(|| baca(r"C:\Windows\Fonts\segoeuib.ttf".into()))).collect()
+    p.teks().map(|t| baca(akar().join("fonts").join(&t.font)).or_else(|| baca(Path::new(r"C:\Windows\Fonts").join(&t.font))).or_else(|| baca(r"C:\Windows\Fonts\segoeuib.ttf".into()))).collect()
 }
 
 pub struct Bitmap { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub data: Vec<u8> }
 
-pub fn gambar(p: &Paket, font: &Huruf, isi: &[String], w: i32, h: i32) -> Option<Bitmap> {
+pub fn gambar(t: &Teks, f: &FontVec, isi: &str, w: i32, h: i32) -> Option<Bitmap> {
     let mut glif = vec![];
-    for ((t, f), isi) in p.teks.iter().zip(font).zip(isi) {
-        let Some(f) = f else { continue };
+    {
         // Skala dari tinggi huruf kapital, supaya ukuran konsisten antar font.
         let uji = PxScale::from(1000.);
         let kapital = f.outline_glyph(f.glyph_id('H').with_scale(uji)).map_or(700., |g| g.px_bounds().height());

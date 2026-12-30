@@ -6,6 +6,9 @@ use windows::{core::*, Win32::UI::{Controls::Dialogs::*, WindowsAndMessaging::*}
 
 const TW: i32 = 480;
 const TH: i32 = 270;
+/// Pratinjau di editor.
+const EW: i32 = 960;
+const EH: i32 = 540;
 fn nama_thumb(id: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -23,7 +26,7 @@ impl App {
         let f = web::folder_thumb().join(nama_thumb(id));
         let Some(p) = self.daftar.iter().find(|p| p.id == id).cloned() else { return };
         let dir = paket::folder_wallpaper();
-        if f.exists() && !(paksa || matches!(p.jenis(), "gelombang")) { return; }
+        if f.exists() && !(paksa || matches!(p.jenis(), "gelombang" | "polos")) { return; }
         let _ = std::fs::create_dir_all(web::folder_thumb());
         let _ = match p.jenis() {
             // Kalau sedang diputar, ambil langsung dari frame-nya; selain itu minta Explorer.
@@ -31,18 +34,28 @@ impl App {
                 let k = &self.kertas[id];
                 self.gpu.foto(k, &self.isi_teks(k), TW, TH, &Momen::default()).and_then(|d| render::simpan_gambar(&f, &d, TW, TH))
             }
-            "video" => sistem::thumbnail(&dir.join(p.video.as_ref().unwrap()), TW, TH).and_then(|(d, w, h)| render::simpan_gambar(&f, &d, w, h)),
             "web" => match p.pratinjau.as_ref().filter(|g| !g.starts_with("http")) { Some(g) => render::kecilkan(&dir.join(g), &f, TW, TH), None => Ok(()) },
-            _ => match self.foto(&p, &dir) { Ok(d) => render::simpan_gambar(&f, &d, TW, TH), Err(_) => Ok(()) },
+            _ => match self.foto(&p, &dir, TW, TH) { Ok((d, _)) => render::simpan_gambar(&f, &d, TW, TH), Err(_) => Ok(()) },
         };
     }
-    fn foto(&self, p: &Paket, dir: &std::path::Path) -> std::result::Result<Vec<u8>, String> {
+    fn foto(&self, p: &Paket, dir: &std::path::Path, w: i32, h: i32) -> std::result::Result<(Vec<u8>, Vec<f32>), String> {
         let info = teks::Info { jam24: self.cfg.b("/umum/jam24"), indonesia: self.cfg.s("/umum/bahasa") == "id", lagu: "Judul Lagu".into(), artis: "Artis".into(), cpu: 12, ram: 48, baterai: 90 };
-        let w = teks::sekarang();
-        let isi: Vec<_> = p.teks.iter().map(|t| teks::isi(&t.isi, &w, &info)).collect();
+        let kini = teks::sekarang();
+        let isi: Vec<_> = p.teks().map(|t| teks::isi(&t.isi, &kini, &info)).collect();
         // Dirender dua kali lebih besar supaya tepinya halus setelah dikecilkan browser.
-        let k = self.gpu.siapkan(p, dir, self.cfg.prop(&p.id), TW, TH)?;
-        self.gpu.foto(&k, &isi, TW, TH, &Momen { detik: 40., spektrum: std::array::from_fn(|i| 0.5 + 0.4 * (i as f32 * 0.5).sin()), ..Default::default() }).map_err(|e| e.message())
+        let mut k = self.gpu.siapkan(p, dir, self.cfg.prop(&p.id), w, h)?;
+        // Video yang belum punya gambar kecil di Windows tetap bisa diedit, latarnya hitam.
+        if let Some(v) = &p.video {
+            // Diingat, supaya menggeser lapisan di editor tidak membuka videonya berulang kali.
+            let mut ingat = self.bingkai_video.borrow_mut();
+            if ingat.as_ref().is_none_or(|i| i.0 != *v) {
+                let f = dir.join(v);
+                let (d, w, h) = sistem::thumbnail(&f, w, h).or_else(|_| crate::video::satu_frame(&f)).unwrap_or((vec![0; 4], 1, 1));
+                *ingat = Some((v.clone(), d, w, h));
+            }
+            if let Some((_, d, w, h)) = ingat.as_ref() { let _ = self.gpu.pasang_latar(&mut k, d, *w, *h); }
+        }
+        self.gpu.foto(&k, &isi, w, h, &Momen { detik: 40., spektrum: std::array::from_fn(|i| 0.5 + 0.4 * (i as f32 * 0.5).sin()), ..Default::default() }).map(|d| (d, k.rasio_foto())).map_err(|e| e.message())
     }
 
     pub fn kirim_keadaan(&mut self) {
@@ -58,6 +71,9 @@ impl App {
         }).collect();
         let monitor: Vec<Value> = crate::desktop::monitor().iter().map(|m| json!({ "nama": m.nama, "x": m.penuh.left, "y": m.penuh.top, "w": m.penuh.right - m.penuh.left, "h": m.penuh.bottom - m.penuh.top, "utama": m.utama })).collect();
         let font: Vec<String> = std::fs::read_dir(paket::akar().join("fonts")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        // Font Windows yang enak dilihat ikut ditawarkan, tanpa disalin.
+        let font: Vec<String> = font.into_iter().chain(["segoeui.ttf", "segoeuil.ttf", "seguisb.ttf", "segoeuib.ttf", "bahnschrift.ttf", "arial.ttf", "arialbd.ttf", "impact.ttf", "georgia.ttf", "times.ttf", "consola.ttf", "comic.ttf"]
+            .into_iter().filter(|f| std::path::Path::new(r"C:\Windows\Fonts").join(f).exists()).map(String::from)).collect();
         let v = json!({ "op": "keadaan", "cfg": self.cfg.v, "prop": cfg::prop_bawaan(), "daftar": daftar, "monitor": monitor, "font": font, "jeda": self.jeda, "henti": self.henti, "bisu": self.bisu,
             "autostart": sistem::autostart(), "versi": env!("CARGO_PKG_VERSION") });
         if let Some(k) = &self.galeri_web { web::kirim_ui(k, &v); }
@@ -89,15 +105,21 @@ impl App {
         self.kirim_keadaan();
     }
 
-    fn pilih_berkas(&self) -> Vec<PathBuf> {
+    fn pilih_berkas(&self, saring: PCWSTR, judul: PCWSTR, banyak: bool) -> Vec<PathBuf> {
         let mut b = vec![0u16; 32768];
         let mut o = OPENFILENAMEW { lStructSize: size_of::<OPENFILENAMEW>() as u32, hwndOwner: self.galeri.unwrap_or_default(),
-            lpstrFilter: w!("Semua yang didukung\0*.wallpaper;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.mp4;*.webm;*.mkv;*.wmv;*.avi;*.mov;*.m4v;*.html;*.htm;project.json;*.ttf;*.otf\0"),
-            lpstrFile: PWSTR(b.as_mut_ptr()), nMaxFile: b.len() as u32, lpstrTitle: w!("Tambah wallpaper"), Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_ALLOWMULTISELECT, ..Default::default() };
+            lpstrFilter: saring,
+            lpstrFile: PWSTR(b.as_mut_ptr()), nMaxFile: b.len() as u32, lpstrTitle: judul, Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | if banyak { OFN_ALLOWMULTISELECT } else { Default::default() }, ..Default::default() };
         if !unsafe { GetOpenFileNameW(&mut o) }.as_bool() { return vec![]; }
         // Satu file: jalur penuh. Banyak file: folder, lalu nama-namanya.
         let v: Vec<String> = b.split(|c| *c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
         if v.len() == 1 { vec![v[0].clone().into()] } else { v[1..].iter().map(|n| PathBuf::from(&v[0]).join(n)).collect() }
+    }
+
+    /// Buang salinan gambar yang dipilih di editor tapi wallpapernya tidak jadi disimpan.
+    pub fn buang_titipan(&mut self) {
+        let pakai: Vec<String> = paket::daftar().iter().flat_map(|p| p.berkas()).collect();
+        for f in self.titipan.drain(..).filter(|f| !pakai.contains(f)) { let _ = std::fs::remove_file(paket::folder_wallpaper().join(f)); }
     }
 
     fn hapus(&mut self, id: &str) {
@@ -162,7 +184,7 @@ impl App {
                 if !web::folder_thumb().join(nama_thumb(&id)).exists() { self.thumb_kotor = Some((id, Instant::now())); }
                 self.kirim_keadaan();
             }
-            "tambah" => { let f = self.pilih_berkas(); if !f.is_empty() { self.impor(f); } }
+            "tambah" => { let f = self.pilih_berkas(w!("Semua yang didukung\0*.wallpaper;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.mp4;*.webm;*.mkv;*.wmv;*.avi;*.mov;*.m4v;*.html;*.htm;project.json;*.ttf;*.otf\0"), w!("Tambah wallpaper"), true); if !f.is_empty() { self.impor(f); } }
             "url" => {
                 let u = s("url").trim().to_string();
                 if !u.starts_with("https://") && !u.starts_with("http://") { self.kabari("Alamatnya harus diawali https://"); return; }
@@ -184,12 +206,22 @@ impl App {
             "muat_playlist" => { self.muat_playlist(&s("nama")); self.kirim_keadaan(); }
             "muat_profil" => { self.muat_profil(&s("nama")); self.kirim_keadaan(); }
             "setelan_ulang" => { self.cfg.v = cfg::bawaan(); self.cfg.tandai(); self.terapkan(false); self.kirim_keadaan(); }
-            "editor_buka" => { let o = json!({ "op": "editor", "id": s("id"), "teks": self.isi_paket(&s("id")), "bawaan": paket::bawaan() }); self.balas(&o); }
+            "editor_buka" => { let o = json!({ "op": "editor", "id": s("id"), "teks": Paket::lengkap(v["teks"].as_str().unwrap_or(&self.isi_paket(&s("id")))), "bawaan": paket::bawaan() }); self.balas(&o); }
+            // Gambar atau video untuk wallpaper yang sedang disusun di editor.
+            "editor_berkas" => {
+                let video = s("jenis") == "video";
+                let saring = if video { w!("Video\0*.mp4;*.webm;*.mkv;*.wmv;*.avi;*.mov;*.m4v\0") } else { w!("Gambar\0*.png;*.webp;*.jpg;*.jpeg;*.bmp;*.gif\0") };
+                let Some(f) = self.pilih_berkas(saring, if video { w!("Pilih video") } else { w!("Pilih gambar") }, false).pop() else { return };
+                match paket::simpan_berkas(&f) {
+                    Ok(n) => { self.titipan.push(n.clone()); self.balas(&json!({ "op": "editor_berkas", "untuk": v["untuk"], "nama": n })); }
+                    Err(e) => self.kabari(&e),
+                }
+            }
             "editor_lihat" => {
-                let hasil = Paket::baca("pratinjau.wallpaper", &s("teks")).and_then(|p| match p.jenis() { "video" | "web" => Err("pratinjau hanya untuk gelombang dan gambar".into()), _ => self.foto(&p, &paket::folder_wallpaper()) });
+                let hasil = Paket::baca("pratinjau.wallpaper", &s("teks")).and_then(|p| match p.jenis() { "web" => Err("wallpaper web tidak bisa diedit di sini".into()), _ => self.foto(&p, &paket::folder_wallpaper(), EW, EH) });
                 let f = web::folder_thumb().join("editor.jpg");
-                let o = match hasil.and_then(|d| render::simpan_gambar(&f, &d, TW, TH).map_err(|e| e.message())) {
-                    Ok(()) => json!({ "op": "editor_foto", "url": format!("https://thumb.example/editor.jpg?{}", self.umur_ms()) }),
+                let o = match hasil.and_then(|(d, r)| render::simpan_gambar(&f, &d, EW, EH).map(|_| r).map_err(|e| e.message())) {
+                    Ok(r) => json!({ "op": "editor_foto", "rasio": r, "url": format!("https://thumb.example/editor.jpg?{}", self.umur_ms()) }),
                     Err(e) => json!({ "op": "editor_foto", "salah": e }),
                 };
                 self.balas(&o);
@@ -197,7 +229,7 @@ impl App {
             "editor_simpan" => {
                 let (isi, id) = (s("teks"), s("id"));
                 let p = match Paket::baca("x.wallpaper", &isi) { Ok(p) => p, Err(e) => return self.kabari(&e) };
-                if !matches!(p.jenis(), "video" | "web") { if let Err(e) = self.gpu.siapkan(&p, &paket::folder_wallpaper(), self.cfg.prop(&id), TW, TH) { return self.kabari(&e); } }
+                if p.jenis() != "web" { if let Err(e) = self.gpu.siapkan(&p, &paket::folder_wallpaper(), self.cfg.prop(&id), TW, TH) { return self.kabari(&e); } }
                 // Bawaan tidak pernah ditimpa; hasilnya selalu jadi wallpaper baru.
                 let hasil = if v["timpa"] == true && self.daftar.iter().any(|p| p.id == id && !id.is_empty()) {
                     std::fs::write(paket::folder_wallpaper().join(&id), &isi).map(|_| id.clone()).map_err(|e| e.to_string())

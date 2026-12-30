@@ -4,7 +4,6 @@ cbuffer Data : register(b0) {
     float4 warna[6];      // lapisan1 atas/bawah, lapisan2 atas/bawah, lapisan3 atas/bawah
     float4 lengkung[2];   // tengah, amplitudo, kecuraman, x
     float4 gelombang;         // tinggi riak, kerapatan, kecepatan, bayangan
-    float4 kotakTeks;     // x, y, lebar, tinggi (piksel)
     float4 warnaTeks;
     float4 rona;          // warna pengali
     float4 nada;          // terang, kontras, saturasi, geser hue
@@ -17,7 +16,6 @@ cbuffer Data : register(b0) {
     float4 spektrum[16];  // 64 pita
 };
 Texture2D gambar : register(t0);
-Texture2D<float> teks : register(t1);
 SamplerState samp : register(s0);
 
 // Tiap wallpaper mengisi fungsi ini. uv 0..1; p.x sudah dikali rasio layar dan 0 di tengah.
@@ -125,8 +123,6 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     float3 g = lerp(dot(c, float3(0.299, 0.587, 0.114)), c, gain.a) * gain.rgb + lift.rgb;
     c = lerp(c, g, lift.a);
 #endif
-    float2 q = px - kotakTeks.xy;
-    if (all(q >= 0) && all(q < kotakTeks.zw)) c = lerp(c, warnaTeks.rgb, teks.Load(int3(q, 0)));
     float n = frac(52.9829189 * frac(dot(pos.xy, float2(0.06711056, 0.00583715))));
     return float4(c + (n - 0.5) / 255.0, 1);
 }

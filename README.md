@@ -18,8 +18,9 @@ Closing the gallery keeps the wallpaper running in the tray. Right-click the tra
 
 ## Features
 
-- **Wallpapers**: images, videos, web pages (`.html` or a link), and animated waves you can recolour and reshape in the editor. You can also write your own HLSL shader.
-- **Text**: day, date, clock, current song, CPU, RAM and battery, with your own fonts.
+- **Make your own**: start from a colour, image, video or the animated waves, then stack transparent images, text and music visualisers on top. Drag them in the preview and choose what goes in front, for example a big clock behind a car.
+- **Wallpapers**: images, videos, web pages (`.html` or a link), animated waves, or your own HLSL shader.
+- **Text**: day, date, clock, current song, CPU, RAM and battery, with Windows fonts or your own.
 - **Saves power**: pauses when an app covers the desktop, and can stop on battery or for the apps you choose. The built-in waves run at 30 FPS by default.
 - **Playlists**: by timer, time of day or Windows theme, with transitions.
 - **More**: several monitors, hotkeys, colour filters, mouse parallax, music reaction and a screensaver.
@@ -37,11 +38,29 @@ Video and web projects can be imported through their `project.json`. Scene proje
 
 Wallpaper Studio is not affiliated with Wallpaper Engine.
 
-## Make a variation
+## Make your own
 
-Copy [`src/waves.wallpaper`](src/waves.wallpaper), change the colours, curves or text, and drag it into the gallery. A `[shader]` section accepts HLSL `float3 latar(float2 uv, float2 p)`.
+Click **Buat wallpaper** in the gallery and pick a starting point. For objects and characters, use a PNG with the background removed.
 
-Extra text looks like `teks = x, y, height, font, content`, where the content can use
+Wallpapers are plain text files, so you can also write them by hand. Copy [`src/waves.wallpaper`](src/waves.wallpaper), change the colours, curves or text, and drag it into the gallery. A `[shader]` section accepts HLSL `float3 latar(float2 uv, float2 p)`.
+
+Layers are drawn in the order they are written, so the last line is in front. Positions and sizes run from 0 to 1.
+
+```ini
+latar = #3c3c3c, #333333
+teks = 0.5, 0.4, 0.22, segoeui.ttf #6f746d 80%, {jam}:{menit}
+suara = tengah, 0.5, 0.62, 1, 0.16, 100, 0.12, 0.55, #ffffff
+foto = 0.5, 0.6, 0.34, 1, 0.8, 0, car.png
+```
+
+| Line | Values |
+| --- | --- |
+| `latar` | top colour, bottom colour (or use `gambar = file` or `video = file`) |
+| `teks` | x, y, height, font with optional colour and opacity, content |
+| `foto` | x, y, height, opacity, shadow, flip (0 or 1), file |
+| `suara` | style (`batang`, `tengah`, `garis`, `lingkaran`), x, y, width, height, bars, thickness, opacity, colour |
+
+Text content can use
 `{hari} {tgl} {bulan} {tahun} {jam} {menit} {detik} {ampm} {lagu} {artis} {cpu} {ram} {baterai}`.
 
 ## Build

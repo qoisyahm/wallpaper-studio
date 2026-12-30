@@ -1,5 +1,5 @@
-//! Direct3D 11: satu segitiga layar penuh per frame.
-use crate::{cfg::Prop, paket::Paket, teks::{self, Huruf}, video::Video};
+//! Direct3D 11: satu segitiga layar penuh untuk latar, lalu satu persegi per lapisan.
+use crate::{cfg::Prop, paket::{Lapis, Paket}, teks::{self, Huruf}, video::Video};
 use std::{ffi::c_void, path::{Path, PathBuf}};
 use windows::{core::*, Win32::{Foundation::*, Graphics::{Direct3D::*, Direct3D11::*, Dxgi::{Common::*, *}, Imaging::*},
     System::{Com::*, LibraryLoader::*}}};
@@ -8,10 +8,13 @@ use windows::{core::*, Win32::{Foundation::*, Graphics::{Direct3D::*, Direct3D11
 #[derive(Clone, Copy)]
 struct Data {
     res: [f32; 2], t: f32, waktu: f32, asal: [f32; 2], tetikus: [f32; 2],
-    warna: [[f32; 4]; 6], lengkung: [[f32; 4]; 2], gelombang: [f32; 4], kotak: [f32; 4], warna_teks: [f32; 4],
+    warna: [[f32; 4]; 6], lengkung: [[f32; 4]; 2], gelombang: [f32; 4], warna_teks: [f32; 4],
     rona: [f32; 4], nada: [f32; 4], gain: [f32; 4], lift: [f32; 4], letak: [f32; 4], sumber: [f32; 4], suara: [f32; 4],
     fx: [[f32; 4]; 12], fxw: [[f32; 4]; 12], spektrum: [f32; 64],
 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DataLapis { kotak: [f32; 4], layar: [f32; 4], warna: [f32; 4], a: [f32; 4], b: [f32; 4], spektrum: [f32; 64] }
 /// Keadaan yang berubah tiap frame.
 #[derive(Clone, Copy)]
 pub struct Momen { pub detik: f64, pub tetikus: [f32; 2], pub spektrum: [f32; 64] }
@@ -21,14 +24,19 @@ pub struct Gpu {
     pub dev: ID3D11Device, ctx: ID3D11DeviceContext, pabrik: IDXGIFactory2,
     vs: ID3D11VertexShader, cb: ID3D11Buffer, samp: ID3D11SamplerState, titik: ID3D11SamplerState,
     transisi: Option<(ID3D11PixelShader, ID3D11BlendState)>,
+    /// Shader terakhir, supaya pratinjau editor tidak mengompilasi yang sama berulang kali.
+    ingat: std::cell::RefCell<Option<(String, ID3D11PixelShader)>>,
+    lapis: (ID3D11VertexShader, ID3D11PixelShader, ID3D11Buffer, ID3D11BlendState),
 }
+/// Gambar lapisan: tekstur, ukurannya, dan batas isi yang tidak transparan (kiri, kanan, bawah; 0..1).
+struct FotoGpu { srv: ID3D11ShaderResourceView, ukuran: [f32; 2], batas: [f32; 4] }
 /// Wallpaper yang sudah siap digambar.
 pub struct Kertas {
     pub paket: Paket, pub prop: Prop, folder: PathBuf, ps: ID3D11PixelShader, gambar: Option<ID3D11ShaderResourceView>, ukuran: [f32; 2],
-    huruf: Huruf, pub video: Option<Video>,
+    foto: Vec<FotoGpu>, huruf: Huruf, pub video: Option<Video>,
 }
 #[derive(Default)]
-pub struct TeksGpu { srv: Option<ID3D11ShaderResourceView>, kotak: [f32; 4] }
+pub struct TeksGpu(Vec<Option<(ID3D11ShaderResourceView, [f32; 4])>>);
 pub struct Rantai { swap: IDXGISwapChain1, rtv: ID3D11RenderTargetView, pub w: i32, pub h: i32 }
 /// Bagian dari kanvas virtual yang tampil di satu layar.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -61,6 +69,17 @@ fn kompilasi(sumber: &str, masuk: PCSTR, target: PCSTR) -> std::result::Result<V
     }
 }
 
+impl Kertas {
+    /// Lebar dibagi tinggi tiap lapisan gambar.
+    pub fn rasio_foto(&self) -> Vec<f32> { self.foto.iter().map(|f| f.ukuran[0] / f.ukuran[1]).collect() }
+    /// Tidak ada yang bergerak sendiri, jadi cukup digambar saat isinya berubah.
+    pub fn diam(&self) -> bool {
+        let (p, r) = (&self.paket, &self.prop);
+        let polos = p.video.is_some() || p.shader.is_none() && (p.jenis() == "polos" || p.gelombang[0] == 0. || p.gelombang[2] == 0. || r.laju == 0.);
+        polos && r.paralaks == 0. && !r.define.contains("FX_")
+    }
+}
+
 impl Gpu {
     pub fn baru() -> Result<Gpu> {
         unsafe {
@@ -84,7 +103,19 @@ impl Gpu {
             let mut titik = None;
             dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_POINT, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut titik))?;
-            Ok(Gpu { dev, ctx, pabrik: pabrik.cast()?, vs: vs.unwrap(), cb: cb.unwrap(), samp: samp.unwrap(), titik: titik.unwrap(), transisi: None })
+            let sumber = include_str!("lapis.hlsl");
+            let (kv, kp) = (kompilasi(sumber, s!("vs"), s!("vs_5_0")).map_err(|e| Error::new(E_FAIL, e))?, kompilasi(sumber, s!("ps"), s!("ps_5_0")).map_err(|e| Error::new(E_FAIL, e))?);
+            let (mut lv, mut lp, mut lc, mut lb) = (None, None, None, None);
+            dev.CreateVertexShader(&kv, None, Some(&mut lv))?;
+            dev.CreatePixelShader(&kp, None, Some(&mut lp))?;
+            dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size_of::<DataLapis>() as u32, Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut lc))?;
+            let mut d = D3D11_BLEND_DESC::default();
+            d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: true.into(), SrcBlend: D3D11_BLEND_ONE, DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD, SrcBlendAlpha: D3D11_BLEND_ZERO, DestBlendAlpha: D3D11_BLEND_ONE, BlendOpAlpha: D3D11_BLEND_OP_ADD, RenderTargetWriteMask: 15 };
+            dev.CreateBlendState(&d, Some(&mut lb))?;
+            let lapis = (lv.unwrap(), lp.unwrap(), lc.unwrap(), lb.unwrap());
+            Ok(Gpu { ingat: Default::default(), lapis, dev, ctx, pabrik: pabrik.cast()?, vs: vs.unwrap(), cb: cb.unwrap(), samp: samp.unwrap(), titik: titik.unwrap(), transisi: None })
         }
     }
 
@@ -103,21 +134,45 @@ impl Gpu {
 
     /// Gambar dikecilkan seperlunya untuk menutupi layar sebelum masuk GPU.
     fn muat_gambar(&self, file: &Path, w: i32, h: i32) -> Result<(ID3D11ShaderResourceView, [f32; 2])> {
-        let (data, w, h) = baca_gambar(file, w, h)?;
+        let (data, w, h) = baca_gambar(file, w, h, false)?;
         Ok((self.tekstur(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, w * 4, &data)?, [w as f32, h as f32]))
+    }
+
+    /// Tepi transparannya dirapikan (premultiplied) sebelum dikecilkan, supaya tidak muncul garis gelap atau putih.
+    fn muat_foto(&self, file: &Path, tinggi: i32) -> Result<FotoGpu> {
+        let (data, w, h) = baca_gambar(file, 1, tinggi.max(1), true)?;
+        let (mut kiri, mut kanan, mut bawah) = (w, 0, 0);
+        for (i, _) in data.chunks_exact(4).enumerate().filter(|(_, p)| p[3] > 40) {
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            (kiri, kanan, bawah) = (kiri.min(x), kanan.max(x + 1), bawah.max(y + 1));
+        }
+        if kanan == 0 { (kiri, kanan, bawah) = (0, w, h); }
+        let batas = [kiri as f32 / w as f32, kanan as f32 / w as f32, bawah as f32 / h as f32, 0.];
+        Ok(FotoGpu { srv: self.tekstur(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, w * 4, &data)?, ukuran: [w as f32, h as f32], batas })
+    }
+    /// Latar pengganti untuk pratinjau video.
+    pub fn pasang_latar(&self, k: &mut Kertas, data: &[u8], w: i32, h: i32) -> Result<()> {
+        k.gambar = Some(self.tekstur(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, w * 4, data)?);
+        k.ukuran = [w as f32, h as f32];
+        Ok(())
     }
 
     fn shader(&self, paket: &Paket, prop: &Prop) -> std::result::Result<ID3D11PixelShader, String> {
         let badan = match (&paket.shader, paket.jenis()) {
             (Some(s), _) => s.as_str(),
             (_, "gambar" | "video") => include_str!("gambar.hlsl"),
+            (_, "polos") => include_str!("polos.hlsl"),
             _ if paket.bentuk.is_some() => include_str!("bentuk.hlsl"),
             _ => include_str!("gelombang.hlsl"),
         };
-        let kode = kompilasi(&format!("{}{}\n#line 1\n{badan}", prop.define, include_str!("prelude.hlsl")), s!("ps"), s!("ps_5_0"))?;
+        let sumber = format!("{}{}\n#line 1\n{badan}", prop.define, include_str!("prelude.hlsl"));
+        if let Some((s, ps)) = self.ingat.borrow().as_ref() { if *s == sumber { return Ok(ps.clone()); } }
+        let kode = kompilasi(&sumber, s!("ps"), s!("ps_5_0"))?;
         let mut ps = None;
         unsafe { self.dev.CreatePixelShader(&kode, None, Some(&mut ps)) }.map_err(|e| e.message())?;
-        ps.ok_or("shader kosong".into())
+        let ps = ps.ok_or("shader kosong")?;
+        *self.ingat.borrow_mut() = Some((sumber, ps.clone()));
+        Ok(ps)
     }
 
     pub fn siapkan(&self, paket: &Paket, folder: &Path, prop: Prop, w: i32, h: i32) -> std::result::Result<Kertas, String> {
@@ -125,12 +180,15 @@ impl Gpu {
         let (gambar, ukuran) = match &paket.gambar {
             Some(g) => { let (a, b) = self.muat_gambar(&folder.join(g), w, h).map_err(|e| format!("gambar tidak bisa dibuka: {}", e.message()))?; (Some(a), b) }
             None if paket.bentuk.is_some() && paket.shader.is_none() && paket.jenis() == "gelombang" => {
-                let (a, b) = self.muat_gambar(&folder.join(paket.bentuk.as_ref().unwrap()), w, h).map_err(|e| format!("bentuk tidak bisa dibuka: {}", e.message()))?;
+                // Ukuran asli: kalau dikecilkan, data di alfanya ikut dikalikan ke warna.
+                let (a, b) = self.muat_gambar(&folder.join(paket.bentuk.as_ref().unwrap()), i32::MAX, i32::MAX).map_err(|e| format!("bentuk tidak bisa dibuka: {}", e.message()))?;
                 (Some(a), b)
             }
             None => (None, [w as f32, h as f32]),
         };
-        Ok(Kertas { huruf: teks::muat_font(paket), paket: paket.clone(), prop, folder: folder.into(), ps, gambar, ukuran, video: None })
+        let foto = paket.lapis.iter().filter_map(|l| match l { Lapis::Foto(f) => Some(f), _ => None })
+            .map(|f| self.muat_foto(&folder.join(&f.file), (f.tinggi * h as f32).round() as i32).map_err(|e| format!("gambar {} tidak bisa dibuka: {}", f.file, e.message()))).collect::<std::result::Result<_, _>>()?;
+        Ok(Kertas { foto, huruf: teks::muat_font(paket), paket: paket.clone(), prop, folder: folder.into(), ps, gambar, ukuran, video: None })
     }
     /// Video dibuka terpisah, karena thumbnail tidak membutuhkannya.
     pub fn buka_video(&self, k: &mut Kertas, utama: HWND, ulang: bool) -> std::result::Result<(), String> {
@@ -145,10 +203,10 @@ impl Gpu {
 
     pub fn buat_teks(&self, k: &Kertas, isi: &[String], w: i32, h: i32) -> TeksGpu {
         if !k.prop.teks { return TeksGpu::default(); }
-        teks::gambar(&k.paket, &k.huruf, isi, w, h).and_then(|b| Some(TeksGpu {
-            srv: Some(self.tekstur(b.w, b.h, DXGI_FORMAT_R8_UNORM, b.w, &b.data).ok()?),
-            kotak: [b.x as f32, b.y as f32, b.w as f32, b.h as f32],
-        })).unwrap_or_default()
+        TeksGpu(k.paket.teks().zip(&k.huruf).zip(isi).map(|((t, f), isi)| {
+            let b = teks::gambar(t, f.as_ref()?, isi, w, h)?;
+            Some((self.tekstur(b.w, b.h, DXGI_FORMAT_R8_UNORM, b.w, &b.data).ok()?, [b.x as f32, b.y as f32, b.w as f32, b.h as f32]))
+        }).collect())
     }
 
     pub fn rantai(&self, hwnd: HWND, w: i32, h: i32) -> Result<Rantai> {
@@ -172,16 +230,68 @@ impl Gpu {
         gelombang[0] *= 1. + suara[0] * r.reaktif * 3.;
         let (srv, ukuran) = match &k.video { Some(v) => (v.srv.clone(), [v.w as f32, v.h as f32]), None => (k.gambar.clone(), k.ukuran) };
         let d = Data { res: b.res, t: (detik * p.gelombang[2] as f64).rem_euclid(200. * std::f64::consts::PI) as f32, waktu: detik.rem_euclid(3600.) as f32,
-            asal: b.asal, tetikus: m.tetikus, warna: p.warna, lengkung: p.lengkung, gelombang, kotak: teks.kotak, warna_teks: r.warna_teks.unwrap_or(p.warna_teks),
+            asal: b.asal, tetikus: m.tetikus, warna: p.warna, lengkung: p.lengkung, gelombang, warna_teks: r.warna_teks.unwrap_or(p.warna_teks),
             rona: r.rona, nada: r.nada, gain: r.gain, lift: r.lift, letak: [r.zoom * (1. + r.paralaks * 0.06), r.x, r.y, r.paralaks],
             sumber: [ukuran[0], ukuran[1], r.sejajar, r.balik as u32 as f32], suara, fx: r.fx, fxw: r.fxw, spektrum: m.spektrum };
         unsafe {
             let c = &self.ctx;
             c.UpdateSubresource(&self.cb, 0, None, (&d as *const Data).cast(), 0, 0);
             self.siap_lukis(rtv, w, h, &k.ps, if r.piksel { &self.titik } else { &self.samp }, &self.cb);
-            c.PSSetShaderResources(0, Some(&[srv, teks.srv.clone()]));
+            c.PSSetShaderResources(0, Some(&[srv]));
             c.Draw(3, 0);
         }
+        self.lukis_lapis(w, h, b, k, teks, m);
+    }
+    /// Menumpuk lapisan di atas latar, dari belakang ke depan.
+    fn lukis_lapis(&self, w: i32, h: i32, b: Bidang, k: &Kertas, teks: &TeksGpu, m: &Momen) {
+        if k.paket.lapis.is_empty() { return; }
+        let c = &self.ctx;
+        let (vs, ps, cb, bs) = &self.lapis;
+        unsafe {
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            c.VSSetShader(vs, None);
+            c.PSSetShader(ps, None);
+            c.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            c.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            c.PSSetSamplers(0, Some(&[Some(self.samp.clone())]));
+            c.OMSetBlendState(bs, None, u32::MAX);
+        }
+        let (mut it, mut ifo) = (0, 0);
+        let kotak = |x: f32, y: f32, w: f32, h: f32| [x * b.res[0] - w / 2., y * b.res[1] - h / 2., w, h];
+        let mut d = DataLapis { kotak: [0.; 4], layar: [w as f32, h as f32, b.asal[0], b.asal[1]], warna: [1.; 4], a: [0.; 4], b: [0.; 4], spektrum: m.spektrum };
+        let warna = |w: [f32; 4], o: f32| [w[0], w[1], w[2], o];
+        for l in &k.paket.lapis {
+            let srv = match l {
+                Lapis::Teks(t) => {
+                    it += 1;
+                    let Some(Some((srv, kt))) = teks.0.get(it - 1) else { continue };
+                    (d.kotak, d.warna, d.a) = (*kt, warna(t.warna.or(k.prop.warna_teks).unwrap_or(k.paket.warna_teks), t.opasitas), [0.; 4]);
+                    Some(srv.clone())
+                }
+                Lapis::Foto(f) => {
+                    let g = &k.foto[ifo];
+                    ifo += 1;
+                    let tinggi = f.tinggi * b.res[1];
+                    // Dibulatkan ke piksel penuh supaya tidak buram.
+                    let kt = kotak(f.x, f.y, tinggi * g.ukuran[0] / g.ukuran[1], tinggi).map(f32::round);
+                    (d.kotak, d.warna, d.a, d.b) = (kt, [1., 1., 1., f.opasitas], [1., f.balik as u32 as f32, f.bayangan, 0.], g.batas);
+                    if f.balik { (d.b[0], d.b[1]) = (1. - g.batas[1], 1. - g.batas[0]); }
+                    Some(g.srv.clone())
+                }
+                Lapis::Suara(s) => {
+                    let tinggi = s.tinggi * b.res[1];
+                    let lebar = if s.gaya == 3 { tinggi } else { s.lebar * b.res[0] };
+                    (d.kotak, d.warna, d.a) = (kotak(s.x, s.y, lebar, tinggi), warna(s.warna, s.opasitas), [2., s.gaya as f32, s.jumlah, s.tebal]);
+                    None
+                }
+            };
+            unsafe {
+                c.UpdateSubresource(cb, 0, None, (&d as *const DataLapis).cast(), 0, 0);
+                c.PSSetShaderResources(0, Some(&[srv]));
+                c.Draw(4, 0);
+            }
+        }
+        unsafe { c.OMSetBlendState(None, None, u32::MAX); }
     }
     unsafe fn siap_lukis(&self, rtv: &ID3D11RenderTargetView, w: i32, h: i32, ps: &ID3D11PixelShader, samp: &ID3D11SamplerState, cb: &ID3D11Buffer) {
         let c = &self.ctx;
@@ -260,7 +370,8 @@ impl Gpu {
 fn wic() -> Result<IWICImagingFactory> { unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) } }
 
 /// Asal gambar: file, atau yang tertanam di exe.
-fn baca_gambar(file: &Path, w: i32, h: i32) -> Result<(Vec<u8>, i32, i32)> {
+/// `alfa`: hasilnya premultiplied.
+fn baca_gambar(file: &Path, w: i32, h: i32, alfa: bool) -> Result<(Vec<u8>, i32, i32)> {
     unsafe {
         let wic = wic()?;
         let buka = wic.CreateDecoderFromFilename(&HSTRING::from(file), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
@@ -269,17 +380,25 @@ fn baca_gambar(file: &Path, w: i32, h: i32) -> Result<(Vec<u8>, i32, i32)> {
         bingkai.GetSize(&mut iw, &mut ih)?;
         let s = (w as f64 / iw as f64).max(h as f64 / ih as f64).min(1.).min(8192. / iw.max(ih) as f64);
         let (w, h) = (((iw as f64 * s).round() as i32).max(1), ((ih as f64 * s).round() as i32).max(1));
-        let skala = wic.CreateBitmapScaler()?;
-        skala.Initialize(&bingkai, w as u32, h as u32, WICBitmapInterpolationModeFant)?;
-        let ubah = wic.CreateFormatConverter()?;
-        ubah.Initialize(&skala, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0., WICBitmapPaletteTypeCustom)?;
+        let (skala, ubah) = (wic.CreateBitmapScaler()?, wic.CreateFormatConverter()?);
+        let ubah_ke = |dari: &IWICBitmapSource, f| ubah.Initialize(dari, f, WICBitmapDitherTypeNone, None, 0., WICBitmapPaletteTypeCustom);
+        // Alfa di gambar bentuk ombak adalah data, bukan transparansi, jadi untuk latar tidak boleh dikalikan ke warnanya.
+        let hasil: IWICBitmapSource = if alfa {
+            ubah_ke(&bingkai.cast()?, &GUID_WICPixelFormat32bppPBGRA)?;
+            skala.Initialize(&ubah, w as u32, h as u32, WICBitmapInterpolationModeFant)?;
+            skala.cast()?
+        } else {
+            skala.Initialize(&bingkai, w as u32, h as u32, WICBitmapInterpolationModeFant)?;
+            ubah_ke(&skala.cast()?, &GUID_WICPixelFormat32bppBGRA)?;
+            ubah.cast()?
+        };
         let mut data = vec![0u8; (w * h * 4) as usize];
-        ubah.CopyPixels(std::ptr::null(), (w * 4) as u32, &mut data)?;
+        hasil.CopyPixels(std::ptr::null(), (w * 4) as u32, &mut data)?;
         Ok((data, w, h))
     }
 }
 /// Perkecil file gambar menjadi thumbnail JPEG.
-pub fn kecilkan(file: &Path, ke: &Path, w: i32, h: i32) -> Result<()> { let (d, w, h) = baca_gambar(file, w, h)?; simpan_gambar(ke, &d, w, h) }
+pub fn kecilkan(file: &Path, ke: &Path, w: i32, h: i32) -> Result<()> { let (d, w, h) = baca_gambar(file, w, h, false)?; simpan_gambar(ke, &d, w, h) }
 
 /// Simpan piksel BGRA sebagai PNG atau JPEG, tergantung ekstensi.
 pub fn simpan_gambar(file: &Path, data: &[u8], w: i32, h: i32) -> Result<()> {
@@ -309,10 +428,24 @@ pub fn simpan_gambar(file: &Path, data: &[u8], w: i32, h: i32) -> Result<()> {
 mod tes {
     use super::*;
     #[test]
+    fn alfa_latar_tidak_dikalikan() {
+        // PNG 2x1 RGBA: (200, 100, 50, 0) dan (200, 100, 50, 128).
+        let png = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 15, 73, 68, 65, 84, 120, 156, 99, 56, 145, 98, 196, 0, 196, 13, 0, 15, 97, 3, 61, 87, 76, 57, 2, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+        let f = std::env::temp_dir().join(format!("studio-alfa-{}.png", std::process::id()));
+        std::fs::write(&f, png).unwrap();
+        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let (a, b) = (baca_gambar(&f, 2, 1, false).unwrap().0, baca_gambar(&f, 2, 1, true).unwrap().0);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(a, [50, 100, 200, 0, 50, 100, 200, 128]);
+        assert!(b[..4] == [0; 4] && b[7] == 128 && b[6].abs_diff(100) < 2);
+    }
+    #[test]
     fn semua_shader_terkompilasi() {
         kompilasi(include_str!("transisi.hlsl"), s!("ps"), s!("ps_5_0")).unwrap();
+        kompilasi(include_str!("lapis.hlsl"), s!("vs"), s!("vs_5_0")).unwrap();
+        kompilasi(include_str!("lapis.hlsl"), s!("ps"), s!("ps_5_0")).unwrap();
         let semua: String = crate::cfg::FX.iter().map(|f| format!("#define FX_{} 1\n", f.to_uppercase())).collect();
-        for badan in [include_str!("bentuk.hlsl"), include_str!("gelombang.hlsl"), include_str!("gambar.hlsl")] {
+        for badan in [include_str!("bentuk.hlsl"), include_str!("gelombang.hlsl"), include_str!("gambar.hlsl"), include_str!("polos.hlsl")] {
             kompilasi(&format!("{semua}#define NADA 1\n{}\n{badan}", include_str!("prelude.hlsl")), s!("ps"), s!("ps_5_0")).unwrap();
         }
     }

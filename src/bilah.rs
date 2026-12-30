@@ -1,7 +1,7 @@
 //! Taskbar transparan dan sembunyi otomatis di sisi mana pun: menitipkan taskbar.dll (folder taskbar/) ke Explorer lewat XAML Diagnostics.
 //! DLL itu mengembalikan taskbar sendiri saat diminta berhenti atau saat proses ini mati.
 use std::{sync::{atomic::{AtomicU32, Ordering::SeqCst}, Arc}, time::{Duration, Instant}};
-use windows::{core::*, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::*, Threading::*}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}};
+use windows::{core::*, Win32::{Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::*, Threading::*}, UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}};
 use crate::desktop;
 
 // Nilai-nilai ini harus sama dengan taskbar/src/lib.rs.
@@ -83,21 +83,22 @@ fn monitor_utama() -> Option<MONITORINFO> {
     let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), &mut m).as_bool().then_some(m) }
 }
-/// Area kerja di tepi taskbar. Sembunyi (tebal 0): aplikasi yang dimaksimalkan memakai seluruh layar.
-/// Tampil: disisakan setebal taskbar, karena Start dan pencarian menempatkan diri dari sini.
+/// Aplikasi yang dimaksimalkan memakai seluruh layar, termasuk tempat taskbar yang sedang sembunyi.
+/// Jangan diubah-ubah saat Start atau panel dibuka: tiap perubahan membuat Windows macet 0,1 sampai 1,7 detik
+/// dan menggeser jendela yang dimaksimalkan (diukur 2026-12-31).
 /// Sengaja tanpa WM_SETTINGCHANGE: begitu diumumkan, Explorer memasang lagi area kerja versinya, dan aplikasi ikut bergeser.
-fn area(tepi: u32, tebal: i32) {
+fn area(tepi: u32) {
     let Some(mut m) = monitor_utama() else { return };
     let (lama, r) = (m.rcWork, m.rcMonitor);
     match tepi {
-        ABE_LEFT => m.rcWork.left = r.left + tebal,
-        ABE_RIGHT => m.rcWork.right = r.right - tebal,
-        ABE_BOTTOM => m.rcWork.bottom = r.bottom - tebal,
-        _ => m.rcWork.top = r.top + tebal,
+        ABE_LEFT => m.rcWork.left = r.left,
+        ABE_RIGHT => m.rcWork.right = r.right,
+        ABE_BOTTOM => m.rcWork.bottom = r.bottom,
+        _ => m.rcWork.top = r.top,
     }
     if m.rcWork == lama { return; }
     unsafe { let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut m.rcWork as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
-    if tebal == 0 { rapikan(&m, tepi); }
+    rapikan(&m, tepi);
 }
 /// Sesuaikan jendela yang sudah dimaksimalkan di monitor utama dengan area kerja sekarang.
 fn rapikan(m: &MONITORINFO, tepi: u32) {
@@ -118,37 +119,48 @@ fn rapikan(m: &MONITORINFO, tepi: u32) {
     let isi = (*m, tepi == ABE_LEFT || tepi == ABE_RIGHT);
     unsafe { let _ = EnumWindows(Some(tiap), LPARAM(&isi as *const _ as isize)); }
 }
-/// Start, pencarian, notifikasi, dan panel cepat milik Windows.
-fn panel_windows(h: HWND) -> bool {
-    if desktop::kelas(h) != "Windows.UI.Core.CoreWindow" && desktop::kelas(h) != "ControlCenterWindow" { return false; }
-    let p = crate::sistem::pid(h);
+/// Lokasi program pemilik jendela, huruf kecil. Kosong kalau tidak ketahuan.
+fn program(h: HWND) -> String {
     unsafe {
-        let Ok(k) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p) else { return false };
+        let Ok(k) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, crate::sistem::pid(h)) else { return String::new() };
         let (mut b, mut n) = ([0u16; 512], 512);
         let ok = QueryFullProcessImageNameW(k, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok();
         let _ = CloseHandle(k);
-        let s = String::from_utf16_lossy(&b[..n as usize]).to_lowercase();
-        ok && ["startmenuexperiencehost.exe", "searchhost.exe", "shellexperiencehost.exe", "shellhost.exe"].iter().any(|x| s.ends_with(x))
+        if ok { String::from_utf16_lossy(&b[..n as usize]).to_lowercase() } else { String::new() }
     }
+}
+/// Start, pencarian, notifikasi, dan panel cepat milik Windows.
+fn panel_windows(h: HWND) -> bool {
+    if desktop::kelas(h) != "Windows.UI.Core.CoreWindow" && desktop::kelas(h) != "ControlCenterWindow" { return false; }
+    let s = program(h);
+    ["startmenuexperiencehost.exe", "searchhost.exe", "shellexperiencehost.exe", "shellhost.exe"].iter().any(|x| s.ends_with(x))
 }
 fn milik_bilah(h: HWND) -> bool {
     matches!(desktop::kelas(h).as_str(), "XamlExplorerHostIslandWindow" | "XamlExplorerHostIslandWindow_WASDK" | "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" | "TaskListThumbnailWnd" | "#32768" | "tooltips_class32")
 }
 
-/// Titik ini tombol aplikasi di taskbar, bukan Start, pencarian, atau panel lain?
-/// Dicari lewat posisinya, karena ElementFromPoint di sini cuma menjawab jendela taskbar.
-fn tombol_aplikasi(uia: &IUIAutomation, bilah: HWND, c: POINT) -> bool {
-    let cari = || -> Result<bool> { unsafe {
-        let simpan = uia.CreateCacheRequest()?;
-        simpan.AddProperty(UIA_BoundingRectanglePropertyId)?;
-        let syarat = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from("Taskbar.TaskListButtonAutomationPeer"))?;
-        let semua = uia.ElementFromHandle(bilah)?.FindAllBuildCache(TreeScope_Descendants, &syarat, &simpan)?;
-        for i in 0..semua.Length()? {
-            if PtInRect(&semua.GetElement(i)?.CachedBoundingRectangle()?, c).as_bool() { return Ok(true); }
+/// Pencarian menempatkan diri dari area kerja, jadi terbuka di balik taskbar. Geser ke sampingnya.
+/// Start dan panel cepat tidak perlu: keduanya sudah menghitung letak taskbar sendiri.
+fn geser_pencarian(tepi: u32, tebal: i32, mon: &RECT) {
+    let mut h = HWND::default();
+    unsafe {
+        while let Ok(k) = FindWindowExW(None, h, w!("Windows.UI.Core.CoreWindow"), None) {
+            h = k;
+            let mut r = RECT::default();
+            if !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut r).is_err() { continue; }
+            // Yang memenuhi layar bukan panel pencarian.
+            if r.right - r.left >= mon.right - mon.left - tebal || r.bottom - r.top > mon.bottom - mon.top - tebal { continue; }
+            let (x, y) = match tepi {
+                ABE_LEFT => (r.left.max(mon.left + tebal), r.top),
+                ABE_RIGHT => (r.left.min(mon.right - tebal - (r.right - r.left)), r.top),
+                ABE_BOTTOM => (r.left, r.top.min(mon.bottom - tebal - (r.bottom - r.top))),
+                _ => (r.left, r.top.max(mon.top + tebal)),
+            };
+            if (x, y) != (r.left, r.top) && program(h).ends_with("\\searchhost.exe") {
+                let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
         }
-        Ok(false)
-    } };
-    cari().unwrap_or(false)
+    }
 }
 
 /// Menentukan kapan taskbar muncul. Yang menggeser dan memulihkan adalah DLL-nya.
@@ -156,11 +168,6 @@ fn awasi(hidup: impl Fn() -> bool) {
     const SELA: Duration = Duration::from_millis(30);
     let (mut tampak, mut hitung, mut cek, mut tepi) = (true, 0u32, None::<Instant>, None::<u32>);
     let mut panel = (HWND::default(), false);
-    // Terakhir kali ada tanda Start atau pencarian mau dibuka atau masih terbuka.
-    let mut perlu = None::<Instant>;
-    // Jendela yang sedang di depan saat tanda itu muncul, dan apakah tombol mouse masih ditekan sejak putaran lalu.
-    let (mut asal, mut ditekan) = (HWND::default(), false);
-    let uia: Option<IUIAutomation> = unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
     while hidup() {
         std::thread::sleep(SELA);
         // Selama ada aplikasi layar penuh di depan (game, film), jangan sentuh taskbar sama sekali.
@@ -191,22 +198,8 @@ fn awasi(hidup: impl Fn() -> bool) {
         // Jarak kursor dari tepi taskbar; cuma dihitung kalau kursornya di monitor ini.
         let di_monitor = c.x >= mon.left && c.x < mon.right && c.y >= mon.top && c.y < mon.bottom;
         let jarak = match t { ABE_LEFT => c.x - mon.left, ABE_RIGHT => mon.right - 1 - c.x, ABE_BOTTOM => mon.bottom - 1 - c.y, _ => c.y - mon.top };
-        // Start membaca area kerja sesaat sebelum terbuka, jadi siapkan sejak tombol Windows atau taskbar ditekan.
-        // Jangan tiap taskbar tampil: mengubah area kerja membuat Explorer macet sekitar setengah detik.
-        let tekan = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) != 0 };
-        // Tombol aplikasi tidak dihitung: jendela yang dibuka dari situ akan ikut menyisakan celah setebal taskbar.
-        let di_bilah = tampak && di_monitor && jarak < tebal;
-        let klik = di_bilah && tekan(VK_LBUTTON);
-        let baru = klik && !ditekan && !uia.as_ref().is_some_and(|u| tombol_aplikasi(u, b, c));
-        ditekan = klik;
-        if panel.1 || tekan(VK_LWIN) || tekan(VK_RWIN) || baru {
-            if perlu.is_none() { asal = fg; }
-            perlu = Some(Instant::now());
-        } else if perlu.is_some_and(|p| p.elapsed() >= Duration::from_millis(1200)) || (fg != asal && !fg.is_invalid() && !desktop::milik_shell(fg) && !milik_bilah(fg)) {
-            // Yang terbuka ternyata aplikasi (Win+angka, Alt+Tab, atau dipilih dari Start), jadi langsung beri layar penuh.
-            perlu = None;
-        }
-        area(t, if perlu.is_some() { tebal } else { 0 });
+        area(t);
+        if panel.1 { geser_pencarian(t, tebal, &mon); }
         let ingin = panel.1 || unsafe {
             if tampak {
                 let bawah = GetAncestor(WindowFromPoint(c), GA_ROOT);
@@ -222,8 +215,6 @@ fn awasi(hidup: impl Fn() -> bool) {
             tampak = ingin;
             hitung = 0;
             suruh(WM_GESER, !tampak as usize, t);
-            // Panggilan pertama ke UI Automation lambat, jadi siapkan sebelum ada yang diklik.
-            if let (true, Some(u)) = (tampak, &uia) { tombol_aplikasi(u, b, c); }
         }
     }
     if let Some(t) = tepi {

@@ -18,7 +18,7 @@ pub struct Rencana { pub kunci: String, penuh: RECT, kerja: RECT, bidang: Bidang
 
 pub struct Layar {
     pub hwnd: HWND, pub tempat: Tempat, pub r: Rencana, pub id: String, rantai: Rantai, teks: TeksGpu, isi: Option<Vec<String>>,
-    trans: Option<(ID3D11ShaderResourceView, u32, Instant)>, pub web: Option<web::Kontrol>, web_minta: bool, suara: bool, tutup: Option<HWND>, tingkat: u8, web_tingkat: Option<(u8, bool)>, gambar_ulang: bool,
+    trans: Option<(ID3D11ShaderResourceView, u32, Instant)>, pub web: Option<web::Kontrol>, web_minta: bool, suara: bool, tutup: Option<HWND>, tingkat: u8, web_tingkat: Option<(u8, bool)>, gambar_ulang: bool, bunyi: bool,
 }
 
 pub struct App {
@@ -28,7 +28,7 @@ pub struct App {
     detik: f64, lalu: Instant, coba_lagi: Option<Instant>, ditunda: Vec<HWND>,
     perekam: Option<Perekam>, media: Option<sistem::Media>, info: teks::Info, cpu: sistem::Cpu, info_waktu: u16, tetikus: [f32; 2], klik: bool,
     hotkey: Vec<String>, hotkey_lama: Option<serde_json::Value>, audio_lain: Vec<u32>, proses: HashMap<u32, String>, proses_waktu: Option<Instant>,
-    main_mulai: Instant, main_kelompok: Option<usize>, tray_ada: bool, ikon_lama: (u8, bool), bilah: crate::bilah::Bilah, pub thumb_kotor: Option<(String, Instant)>,
+    main_mulai: Instant, main_kelompok: Option<usize>, tray_ada: bool, ikon_lama: (u8, bool), bilah: crate::bilah::Bilah, pub thumb_kotor: Option<(String, Instant)>, pub titipan: Vec<String>, pub bingkai_video: std::cell::RefCell<Option<(String, Vec<u8>, i32, i32)>>,
 }
 
 pub fn pesan(induk: Option<HWND>, s: &str, gaya: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -56,7 +56,7 @@ impl App {
             env: None, env_minta: false, jeda: false, henti: false, bisu: false, kunci: false, mati: false, saver, selalu: false, dilepas: false, tingkat: JALAN,
             detik: 0., lalu: k, coba_lagi: None, ditunda: vec![], perekam: None, media: None, info: Default::default(), cpu: Default::default(), info_waktu: 99, tetikus: [0.; 2], klik: false,
             hotkey: vec![], hotkey_lama: None, audio_lain: vec![], proses: HashMap::new(), proses_waktu: None, main_mulai: k, main_kelompok: None, tray_ada: false,
-            ikon_lama: (255, false), bilah: crate::bilah::Bilah::baru(), thumb_kotor: None })
+            ikon_lama: (255, false), bilah: crate::bilah::Bilah::baru(), thumb_kotor: None, titipan: vec![], bingkai_video: Default::default() })
     }
 
     pub fn mulai(&mut self) {
@@ -117,7 +117,7 @@ impl App {
         let (sx, sy) = (rantai.w as f32 / w as f32, rantai.h as f32 / h as f32);
         let mut r2 = r;
         r2.bidang = Bidang { asal: [(r2.bidang.asal[0] * sx).round(), (r2.bidang.asal[1] * sy).round()], res: [r2.bidang.res[0] * sx, r2.bidang.res[1] * sy] };
-        Some(Layar { hwnd, tempat, r: r2, id, rantai, teks: Default::default(), isi: None, trans: None, web: None, web_minta: false, suara: false, tutup: None, tingkat: JALAN, web_tingkat: None, gambar_ulang: true })
+        Some(Layar { hwnd, tempat, r: r2, id, rantai, teks: Default::default(), isi: None, trans: None, web: None, web_minta: false, suara: false, tutup: None, tingkat: JALAN, web_tingkat: None, gambar_ulang: true, bunyi: false })
     }
     fn buang_layar(&mut self, pilih: impl Fn(&Layar) -> bool) {
         let (buang, sisa) = std::mem::take(&mut self.layar).into_iter().partition(|l| pilih(l));
@@ -206,8 +206,8 @@ impl App {
     /// Hotkey, tray, ikon desktop, prioritas, dan thread pembantu.
     fn setelan_sistem(&mut self) {
         let k = |f: fn(&Kertas) -> bool| self.kertas.values().any(f);
-        let punya = |s: &'static str| self.kertas.values().any(|k| k.paket.teks.iter().any(|t| t.isi.contains(s)));
-        let suara = self.layar.iter().any(|l| l.suara) || k(|k| k.prop.perlu_suara() || k.paket.shader.as_ref().is_some_and(|s| s.contains("suara") || s.contains("spektrum") || s.contains("pita(")));
+        let punya = |s: &'static str| self.kertas.values().any(|k| k.paket.teks().any(|t| t.isi.contains(s)));
+        let suara = self.layar.iter().any(|l| l.suara) || k(|k| k.prop.perlu_suara() || k.paket.bersuara());
         let media = punya("{lagu}") || punya("{artis}");
         if suara != self.perekam.is_some() { self.perekam = suara.then(Perekam::mulai); }
         if media != self.media.is_some() { self.media = media.then(sistem::Media::mulai); }
@@ -322,7 +322,7 @@ impl App {
         self.perekam.as_ref().map_or([0.; 64], |p| p.pita().map(|v| (v * g).min(1.5)))
     }
 
-    pub fn isi_teks(&self, k: &Kertas) -> Vec<String> { let w = teks::sekarang(); k.paket.teks.iter().map(|t| teks::isi(&t.isi, &w, &self.info)).collect() }
+    pub fn isi_teks(&self, k: &Kertas) -> Vec<String> { let w = teks::sekarang(); k.paket.teks().map(|t| teks::isi(&t.isi, &w, &self.info)).collect() }
 
     pub fn bingkai(&mut self) {
         let kini = Instant::now();
@@ -339,12 +339,13 @@ impl App {
             self.info_waktu = w.wSecond;
             (self.info.jam24, self.info.indonesia) = (self.cfg.b("/umum/jam24"), self.cfg.s("/umum/bahasa") == "id");
             if let Some(m) = &self.media { (self.info.lagu, self.info.artis) = m.baca(); }
-            if self.kertas.values().any(|k| k.paket.teks.iter().any(|t| ["{cpu}", "{ram}", "{baterai}"].iter().any(|s| t.isi.contains(s)))) {
+            if self.kertas.values().any(|k| k.paket.teks().any(|t| ["{cpu}", "{ram}", "{baterai}"].iter().any(|s| t.isi.contains(s)))) {
                 (self.info.cpu, self.info.ram, self.info.baterai) = (self.cpu.persen(), sistem::ram(), sistem::baterai().1);
             }
         }
         if aktif { self.baca_tetikus(); }
         let m = self.momen();
+        let bunyi = m.spektrum.iter().any(|v| *v > 0.003);
         let mut gagal = None;
         let mut baru: Vec<String> = vec![];
         for (id, k) in &mut self.kertas { if let Some(v) = &mut k.video { if v.frame(&self.gpu.dev) { baru.push(id.clone()); } } }
@@ -368,10 +369,11 @@ impl App {
             let l = &mut self.layar[i];
             let durasi = self.cfg.f("/playlist/durasi").clamp(0.1, 10.) as f32;
             if l.trans.as_ref().is_some_and(|t| t.2.elapsed().as_secs_f32() >= durasi) { l.trans = None; ganti = true; }
-            // Video tanpa efek hanya digambar kalau ada frame baru.
-            let hidup = l.trans.is_some() || k.video.is_none() || !k.prop.define.is_empty() || k.prop.paralaks > 0. || baru.contains(&l.id);
+            // Video dan wallpaper diam hanya digambar kalau ada yang berubah. Gelombang suara digambar sekali lagi setelah hening.
+            let hidup = l.trans.is_some() || !k.diam() || baru.contains(&l.id) || k.paket.bersuara() && (bunyi || l.bunyi);
             let terlihat = l.tutup.is_none() && l.tingkat < JEDA;
             if !(ganti || terlihat && hidup) { continue; }
+            l.bunyi = bunyi;
             let trans = l.trans.as_ref().map(|t| (&t.0, t.1, t.2.elapsed().as_secs_f32() / durasi));
             if let Err(e) = self.gpu.tampil(&l.rantai, l.r.bidang, k, &l.teks, &m, trans) { gagal = Some(e); }
         }
@@ -556,6 +558,8 @@ impl App {
                 if let Some(g) = self.galeri.take() { self.ditunda.retain(|h| *h != g); }
                 if let Some(k) = self.galeri_web.take() { unsafe { let _ = k.Close(); } }
                 self.ui_siap = false;
+                self.buang_titipan();
+                self.bingkai_video.take();
                 // Tanpa pemakai, lepas WebView supaya prosesnya ikut mati.
                 if !self.layar.iter().any(|l| l.web.is_some() || l.web_minta) { self.env = None; self.env_minta = false; }
             }
@@ -600,6 +604,7 @@ impl App {
 
     pub fn tutup(&mut self) {
         self.cfg.simpan(true);
+        self.buang_titipan();
         if self.tray_ada { self.tray(NIM_DELETE); }
         if self.ikon_lama != (255, false) { desktop::ikon(255, sistem::ikon_dimatikan()); }
         if let Some(k) = self.galeri_web.take() { unsafe { let _ = k.Close(); } }
